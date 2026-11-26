@@ -1,0 +1,160 @@
+name: Reusable ECS Service Deploy
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        required: true
+        type: string
+      service_name:
+        required: true
+        type: string
+      ecr_repo:
+        required: true
+        type: string
+      dockerfile:
+        required: true
+        type: string
+      container_name:
+        required: true
+        type: string
+      run_migrations:
+        required: false
+        type: boolean
+        default: false
+      smoke_test_url_var:
+        required: false
+        type: string
+        default: ""
+    secrets:
+      AWS_DEPLOY_ROLE_ARN:
+        required: true
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Configure AWS Credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502 # v4.0.2
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION || 'us-east-1' }}
+
+      - name: Login to Amazon ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@062b18b96a7aff071d4dc91bc00c4c1a7945b076 # v2.0.1
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@c47758b77c9736f4b2f4073b4d54b698d384b681 # v3.7.1
+
+      - name: Build Docker Image (for scan)
+        uses: docker/build-push-action@4f58ea79222b3b9dc2c8bbdd6dbceb76d502d2ce # v6.9.0
+        with:
+          context: .
+          file: ${{ inputs.dockerfile }}
+          load: true
+          tags: ${{ steps.ecr-login.outputs.registry }}/${{ inputs.ecr_repo }}:sha-${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Scan Docker Image with Trivy
+        uses: aquasecurity/trivy-action@915b19ccf73b919d2d8fd04a2fac1c0a0b1565a1 # 0.29.0
+        with:
+          image-ref: ${{ steps.ecr-login.outputs.registry }}/${{ inputs.ecr_repo }}:sha-${{ github.sha }}
+          format: 'table'
+          exit-code: '1'
+          ignore-unfixed: true
+          severity: 'CRITICAL,HIGH'
+
+      - name: Push Immutable Image to ECR
+        id: push
+        uses: docker/build-push-action@4f58ea79222b3b9dc2c8bbdd6dbceb76d502d2ce # v6.9.0
+        with:
+          context: .
+          file: ${{ inputs.dockerfile }}
+          push: true
+          tags: ${{ steps.ecr-login.outputs.registry }}/${{ inputs.ecr_repo }}:sha-${{ github.sha }}
+          cache-from: type=gha
+
+      - name: Run Controlled Database Migration Task
+        if: inputs.run_migrations == true
+        env:
+          ENV_SHORT: ${{ inputs.environment == 'development' && 'dev' || inputs.environment }}
+          IMAGE_URI: ${{ steps.ecr-login.outputs.registry }}/${{ inputs.ecr_repo }}@${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          CLUSTER="abos-${ENV_SHORT}-cluster"
+          MIGRATE_FAMILY="abos-${ENV_SHORT}-laravel-migrate"
+          API_SERVICE="abos-${ENV_SHORT}-laravel-api"
+
+          # Fetch current task definition and update image digest
+          aws ecs describe-task-definition --task-definition "$MIGRATE_FAMILY" --query 'taskDefinition' > migrate-td.json
+          jq --arg IMG "$IMAGE_URI" '
+            del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)
+            | .containerDefinitions[0].image = $IMG
+          ' migrate-td.json > migrate-td-new.json
+
+          NEW_MIGRATE_TD=$(aws ecs register-task-definition --cli-input-json file://migrate-td-new.json --query 'taskDefinition.taskDefinitionArn' --output text)
+
+          # Reuse network configuration from the live ECS service
+          NET_CFG=$(aws ecs describe-services --cluster "$CLUSTER" --services "$API_SERVICE" --query 'services[0].networkConfiguration' --output json)
+
+          TASK_ARN=$(aws ecs run-task \
+            --cluster "$CLUSTER" \
+            --task-definition "$NEW_MIGRATE_TD" \
+            --launch-type FARGATE \
+            --network-configuration "$NET_CFG" \
+            --query 'tasks[0].taskArn' --output text)
+
+          echo "Waiting for migration task: $TASK_ARN"
+          aws ecs wait tasks-stopped --cluster "$CLUSTER" --tasks "$TASK_ARN"
+
+          EXIT_CODE=$(aws ecs describe-tasks --cluster "$CLUSTER" --tasks "$TASK_ARN" --query 'tasks[0].containers[0].exitCode' --output text)
+          if [ "$EXIT_CODE" != "0" ]; then
+            echo "ERROR: Migration task failed with exit code $EXIT_CODE. Stopping deployment."
+            exit 1
+          fi
+          echo "Migration task succeeded."
+
+      - name: Deploy ECS Service with Immutable Image Digest
+        env:
+          ENV_SHORT: ${{ inputs.environment == 'development' && 'dev' || inputs.environment }}
+          IMAGE_URI: ${{ steps.ecr-login.outputs.registry }}/${{ inputs.ecr_repo }}@${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          CLUSTER="abos-${ENV_SHORT}-cluster"
+          SERVICE="abos-${ENV_SHORT}-${{ inputs.service_name }}"
+
+          CURRENT_TD=$(aws ecs describe-services --cluster "$CLUSTER" --services "$SERVICE" --query 'services[0].taskDefinition' --output text)
+          aws ecs describe-task-definition --task-definition "$CURRENT_TD" --query 'taskDefinition' > td.json
+
+          jq --arg IMG "$IMAGE_URI" --arg NAME "${{ inputs.container_name }}" '
+            del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)
+            | .containerDefinitions |= map(if .name == $NAME then .image = $IMG else . end)
+          ' td.json > td-new.json
+
+          NEW_TD=$(aws ecs register-task-definition --cli-input-json file://td-new.json --query 'taskDefinition.taskDefinitionArn' --output text)
+          aws ecs update-service --cluster "$CLUSTER" --service "$SERVICE" --task-definition "$NEW_TD" --force-new-deployment
+
+          echo "Waiting for ECS service $SERVICE stability..."
+          aws ecs wait services-stable --cluster "$CLUSTER" --services "$SERVICE"
+
+      - name: Run Post-Deployment Smoke Test
+        if: inputs.smoke_test_url_var != ''
+        env:
+          SMOKE_URL: ${{ vars[inputs.smoke_test_url_var] }}
+        run: |
+          if [ -n "$SMOKE_URL" ]; then
+            curl -fsS --retry 5 --retry-delay 5 "$SMOKE_URL/api/health/live"
+            curl -fsS --retry 5 --retry-delay 5 "$SMOKE_URL/api/health/ready"
+          else
+            echo "Smoke test URL variable not set; skipping external HTTP probe."
+          fi

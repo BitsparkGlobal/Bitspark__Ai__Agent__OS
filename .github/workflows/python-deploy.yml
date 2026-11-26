@@ -1,0 +1,41 @@
+name: CD - Python AI Service
+
+on:
+  push:
+    branches: [develop, staging, main]
+    paths:
+      - 'ai/**'
+      - 'docker/python-ai/**'
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  resolve-env:
+    runs-on: ubuntu-latest
+    outputs:
+      environment: ${{ steps.map.outputs.environment }}
+      env_short: ${{ steps.map.outputs.env_short }}
+    steps:
+      - id: map
+        run: |
+          case "${{ github.ref_name }}" in
+            develop) echo "environment=development"; echo "env_short=dev" ;;
+            staging) echo "environment=staging"; echo "env_short=staging" ;;
+            main)    echo "environment=production"; echo "env_short=production" ;;
+            *) exit 1 ;;
+          esac
+
+  deploy:
+    needs: resolve-env
+    uses: ./.github/workflows/_reusable-ecs-deploy.yml
+    with:
+      environment: ${{ needs.resolve-env.outputs.environment }}
+      service_name: python-ai
+      ecr_repo: ${{ needs.resolve-env.outputs.env_short }}/abos-python-ai
+      dockerfile: docker/python-ai/Dockerfile
+      container_name: python-ai
+      run_migrations: false
+    secrets:
+      AWS_DEPLOY_ROLE_ARN: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}

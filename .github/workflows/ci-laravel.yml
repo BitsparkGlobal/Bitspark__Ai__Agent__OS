@@ -1,0 +1,59 @@
+name: CI - Laravel API & Workers
+
+on:
+  pull_request:
+    paths:
+      - 'backend/**'
+      - 'docker/laravel-*/**'
+      - '.github/workflows/ci-laravel.yml'
+  push:
+    branches: [develop, staging, main]
+    paths:
+      - 'backend/**'
+
+jobs:
+  test-and-lint:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Setup PHP 8.2
+        uses: shivammathur/setup-php@9e71005a74e1e1e8999357282195a9346f8368f4 # v2.32.0
+        with:
+          php-version: '8.2'
+          extensions: pdo_sqlite, pgsql, pdo_pgsql, redis, mbstring, xml, bcmath, intl
+          coverage: none
+
+      - name: Cache Composer dependencies
+        uses: actions/cache@1bd1e32a3bdc45362d1e726936510720a7c30a57 # v4.2.0
+        with:
+          path: backend/vendor
+          key: composer-${{ hashFiles('backend/composer.lock') }}
+
+      - name: Validate composer.json
+        run: composer validate --strict
+
+      - name: Install Composer dependencies
+        run: composer install --no-interaction --prefer-dist
+
+      - name: Composer security audit
+        run: composer audit --locked
+
+      - name: Laravel Pint formatting check
+        run: ./vendor/bin/pint --test
+
+      - name: Prepare test environment
+        run: |
+          cp .env.example .env
+          php artisan key:generate
+          touch database/database.sqlite
+
+      - name: Run PHPUnit tests
+        run: php artisan test
+
+      - name: Validate Laravel boot & config
+        run: php artisan about --only=environment
